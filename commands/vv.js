@@ -1,49 +1,44 @@
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
-const MEDIA_TYPES = [
-    ['imageMessage', 'image'],
-    ['videoMessage', 'video'],
-    ['audioMessage', 'audio']
-];
-
-const MESSAGE_WRAPPERS = [
-    'ephemeralMessage',
-    'viewOnceMessage',
-    'viewOnceMessageV2',
-    'viewOnceMessageV2Extension'
-];
+const MEDIA_TYPES = [['imageMessage', 'image'], ['videoMessage', 'video'], ['audioMessage', 'audio']];
+const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'];
 
 function unwrapMessage(message) {
     let current = message || {};
-
-    for (let depth = 0; depth < 8; depth += 1) {
-        const wrapper = MESSAGE_WRAPPERS.find(name => current?.[name]?.message);
+    for (let depth = 0; depth < 8; depth++) {
+        const wrapper = WRAPPERS.find(name => current?.[name]?.message);
         if (!wrapper) break;
         current = current[wrapper].message;
     }
-
     return current || {};
 }
 
 function getContextInfo(message) {
     const content = unwrapMessage(message);
-    const candidates = [
-        content.extendedTextMessage,
-        content.imageMessage,
-        content.videoMessage,
-        content.audioMessage,
-        content.documentMessage,
-        content.buttonsResponseMessage,
-        content.listResponseMessage,
-        content.templateButtonReplyMessage
-    ];
 
-    return candidates.find(candidate => candidate?.contextInfo)?.contextInfo || null;
+    function findContext(value) {
+        if (!value || typeof value !== 'object') return null;
+        if (value.contextInfo?.quotedMessage) return value.contextInfo;
+        for (const key of WRAPPERS) {
+            if (value[key]?.message) {
+                const nested = findContext(value[key].message);
+                if (nested) return nested;
+            }
+        }
+        for (const [key, nested] of Object.entries(value)) {
+            if (key === 'contextInfo' || !nested || typeof nested !== 'object') continue;
+            const found = findContext(nested);
+            if (found) return found;
+        }
+        return null;
+    }
+
+    return findContext(content);
 }
 
 function getQuotedMessage(msg) {
-    const contextInfo = getContextInfo(msg?.message);
-    return contextInfo?.quotedMessage ? unwrapMessage(contextInfo.quotedMessage) : null;
+    const context = getContextInfo(msg?.message);
+    return context?.quotedMessage ? unwrapMessage(context.quotedMessage) : null;
 }
 
 function findMediaMessage(message) {
@@ -52,77 +47,42 @@ function findMediaMessage(message) {
     return media ? { key: media[0], type: media[1], message: content[media[0]] } : null;
 }
 
-async function sendLoadingReaction(sock, from, msg) {
-    try {
-        await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
-    } catch (_) {
-        // Some WhatsApp clients or restricted chats do not accept reactions.
-    }
-}
-
 function createVvCommand(commandName = 'vv') {
-    return async function viewOnceCommand(sock, from, msg) {
-        await sendLoadingReaction(sock, from, msg);
+    return async function viewOnceCommand(sock, from, msg, downloadMedia = downloadContentFromMessage) {
+        try {
+            await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
+        } catch (_) {}
 
-        const quotedMessage = getQuotedMessage(msg);
-        if (!quotedMessage) {
-            return sock.sendMessage(
-                from,
-                { text: `❌ Reply to a View-Once image, video, or audio message with .${commandName}.` },
-                { quoted: msg }
-            );
-        }
+        const quoted = getQuotedMessage(msg);
+        if (!quoted) return sock.sendMessage(from, { text: `❌ Reply to a view-once image, video, or audio message with .${commandName}.` }, { quoted: msg });
 
-        const media = findMediaMessage(quotedMessage);
-        if (!media) {
-            return sock.sendMessage(
-                from,
-                { text: `❌ The quoted message is not a supported View-Once image, video, or audio message for .${commandName}.` },
-                { quoted: msg }
-            );
-        }
+        const media = findMediaMessage(quoted);
+        if (!media) return sock.sendMessage(from, { text: `❌ The quoted message is not a supported view-once message for .${commandName}.` }, { quoted: msg });
 
         try {
-            const stream = await downloadContentFromMessage(media.message, media.type);
+            const stream = await downloadMedia(media.message, media.type);
             const chunks = [];
-            for await (const chunk of stream) chunks.push(chunk);
-            const buffer = Buffer.concat(chunks);
-
+            let size = 0;
+            for await (const chunk of stream) {
+                size += chunk.length;
+                if (size > 25 * 1024 * 1024) throw new Error('View-once media exceeds the 25 MB limit');
+                chunks.push(chunk);
+            }
+            const buffer = Buffer.concat(chunks, size);
             if (!buffer.length) throw new Error('empty media response');
 
-            const caption = `✅ View-Once ${media.type.charAt(0).toUpperCase() + media.type.slice(1)} Downloaded`;
-            let payload;
-
-            if (media.type === 'image') {
-                payload = { image: buffer, caption };
-            } else if (media.type === 'video') {
-                payload = {
-                    video: buffer,
-                    mimetype: media.message.mimetype || 'video/mp4',
-                    caption
-                };
-            } else {
-                payload = {
-                    audio: buffer,
-                    mimetype: media.message.mimetype || 'audio/mp4',
-                    fileName: 'view-once-audio.mp4',
-                    ptt: false
-                };
-            }
+            const caption = `✅ View-Once ${media.type[0].toUpperCase() + media.type.slice(1)} Downloaded`;
+            const payload = media.type === 'image'
+                ? { image: buffer, mimetype: media.message.mimetype || 'image/jpeg', caption }
+                : media.type === 'video'
+                    ? { video: buffer, mimetype: media.message.mimetype || 'video/mp4', caption }
+                    : { audio: buffer, mimetype: media.message.mimetype || 'audio/mp4', fileName: 'view-once-audio.mp4', ptt: false };
 
             await sock.sendMessage(from, payload, { quoted: msg });
-            try {
-                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch (_) {
-                // A successful media send should not be reported as a failure if the reaction is rejected.
-            }
+            try { await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }); } catch (_) {}
         } catch (error) {
-            console.error(`[${commandName}] View-Once media download failed:`, error.message);
-            await sock.sendMessage(
-                from,
-                { text: `❌ Failed to download the View-Once media with .${commandName}. It may have expired or WhatsApp may have removed its media key.` },
-                { quoted: msg }
-            );
+            console.error(`[${commandName}] View-once media download failed:`, error.message);
+            await sock.sendMessage(from, { text: `❌ Failed to download the view-once media with .${commandName}. It may have expired or WhatsApp may have removed its media key.` }, { quoted: msg });
         }
     };
 }
